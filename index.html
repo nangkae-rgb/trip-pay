@@ -30,12 +30,26 @@
 (()=>{
 const KEY='trippay_offline_v1';
 const currencyNames={THB:'태국 바트',KRW:'대한민국 원',USD:'미국 달러',JPY:'일본 엔',EUR:'유로',VND:'베트남 동',TWD:'대만 달러',SGD:'싱가포르 달러'};
+const currencyDecimals={THB:2,KRW:0,USD:2,JPY:0,EUR:2,VND:0,TWD:0,SGD:2};
+function decimalsOf(c){return currencyDecimals[c]??2}
+function unitOf(c){return Math.pow(10,-decimalsOf(c))}
+function roundUnit(n,c){const f=Math.pow(10,decimalsOf(c));return Math.round((Number(n)||0)*f)/f}
+function todayLocal(d=new Date()){const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())}
+function splitEqual(amount,ids,currency){
+ const f=Math.pow(10,decimalsOf(currency));
+ const totalUnits=Math.round(amount*f);
+ const base=Math.floor(totalUnits/ids.length);
+ let rem=totalUnits-base*ids.length;
+ const sh={};
+ ids.forEach(pid=>{let u=base;if(rem>0){u+=1;rem--}sh[pid]=u/f});
+ return sh;
+}
 let db=load(), activeId=db.activeId||null, tab='expenses';
 function load(){try{return JSON.parse(localStorage.getItem(KEY))||{trips:[],activeId:null}}catch(e){return{trips:[],activeId:null}}}
 function save(){db.activeId=activeId;localStorage.setItem(KEY,JSON.stringify(db))}
 function id(){return Date.now().toString(36)+Math.random().toString(36).slice(2,7)}
 function trip(){return db.trips.find(t=>t.id===activeId)}
-function fmt(n,t=trip()){return new Intl.NumberFormat('ko-KR',{maximumFractionDigits:2}).format(Number(n)||0)+' '+(t?.currency||'THB')}
+function fmt(n,t=trip()){const c=t?.currency||'THB';return new Intl.NumberFormat('ko-KR',{maximumFractionDigits:decimalsOf(c)}).format(roundUnit(n,c))+' '+c}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function toast(s){const r=document.getElementById('toastRoot');r.innerHTML='<div class="toast">'+esc(s)+'</div>';setTimeout(()=>r.innerHTML='',2200)}
 function personName(t,pid){return t.members.find(m=>m.id===pid)?.name||'삭제된 멤버'}
@@ -47,11 +61,19 @@ function balances(t){
  return b;
 }
 function suggestedTransfers(t){
- const b=balances(t), debtors=[],creditors=[];
- Object.entries(b).forEach(([pid,v])=>{if(v<-.005)debtors.push({id:pid,v:-v});if(v>.005)creditors.push({id:pid,v})});
+ const c=t.currency,f=Math.pow(10,decimalsOf(c));
+ // 잔액을 통화 최소 단위(정수)로 바꿔 계산해 소수 송금액이 나오지 않게 한다.
+ const units={};let sum=0;
+ Object.entries(balances(t)).forEach(([pid,v])=>{units[pid]=Math.round(v*f);sum+=units[pid]});
+ if(sum!==0){ // 반올림 차액은 가장 큰 잔액 한 명에게 몰아 합계를 0으로 맞춘다.
+  const pid=Object.keys(units).sort((a,b)=>Math.abs(units[b])-Math.abs(units[a]))[0];
+  if(pid!==undefined)units[pid]-=sum;
+ }
+ const debtors=[],creditors=[];
+ Object.entries(units).forEach(([pid,v])=>{if(v<0)debtors.push({id:pid,v:-v});if(v>0)creditors.push({id:pid,v})});
  debtors.sort((a,b)=>b.v-a.v);creditors.sort((a,b)=>b.v-a.v);
  const out=[];let i=0,j=0;
- while(i<debtors.length&&j<creditors.length){let x=Math.min(debtors[i].v,creditors[j].v);if(x>.005)out.push({from:debtors[i].id,to:creditors[j].id,amount:x});debtors[i].v-=x;creditors[j].v-=x;if(debtors[i].v<.005)i++;if(creditors[j].v<.005)j++}
+ while(i<debtors.length&&j<creditors.length){const x=Math.min(debtors[i].v,creditors[j].v);if(x>0)out.push({from:debtors[i].id,to:creditors[j].id,amount:x/f});debtors[i].v-=x;creditors[j].v-=x;if(debtors[i].v===0)i++;if(creditors[j].v===0)j++}
  return out;
 }
 function total(t){return allExpenses(t).reduce((s,e)=>s+Number(e.amount),0)}
@@ -108,12 +130,12 @@ function bindTab(t){
   document.querySelectorAll('[data-rename]').forEach(btn=>btn.onclick=()=>memberModal(btn.dataset.rename));
  }
  if(tab==='settings'){
-  document.getElementById('saveTrip').onclick=()=>{t.name=document.getElementById('tripName').value.trim()||'새 여행';t.currency=document.getElementById('tripCurrency').value;t.startDate=document.getElementById('tripDate').value;save();render();toast('여행 설정을 저장했어요')};
+  document.getElementById('saveTrip').onclick=()=>{const newCurrency=document.getElementById('tripCurrency').value;const hasRecords=(t.expenses||[]).length||(t.settlements||[]).length;if(newCurrency!==t.currency&&hasRecords&&!confirm('통화를 바꾸면 기존 금액 숫자는 그대로이고 단위만 '+t.currency+'에서 '+newCurrency+'(으)로 바뀝니다. 환율 환산은 되지 않습니다.\n\n예: 1,000 '+t.currency+' → 1,000 '+newCurrency+'\n\n그래도 바꿀까요?')){document.getElementById('tripCurrency').value=t.currency;return}t.name=document.getElementById('tripName').value.trim()||'새 여행';t.currency=newCurrency;t.startDate=document.getElementById('tripDate').value;save();render();toast('여행 설정을 저장했어요')};
   document.getElementById('deleteTrip').onclick=()=>{if(confirm('이 여행과 모든 기록을 삭제할까요?')){db.trips=db.trips.filter(x=>x.id!==t.id);activeId=null;save();render()}};
  }
  if(tab==='settle'){
   const share=document.getElementById('shareResult');if(share)share.onclick=()=>summaryModal();
-  const btn=document.getElementById('recordSettle');if(btn)btn.onclick=()=>{const trs=suggestedTransfers(t);if(!trs.length)return;trs.forEach(s=>t.settlements.push({...s,id:id(),date:new Date().toISOString().slice(0,10),note:'정산 제안으로 기록'}));save();render();toast('정산 송금을 기록했어요')};
+  const btn=document.getElementById('recordSettle');if(btn)btn.onclick=()=>{const trs=suggestedTransfers(t);if(!trs.length)return;trs.forEach(s=>t.settlements.push({...s,id:id(),date:todayLocal(),note:'정산 제안으로 기록'}));save();render();toast('정산 송금을 기록했어요')};
   const add=document.getElementById('addTransfer');if(add)add.onclick=()=>transferModal();
   document.querySelectorAll('[data-transfer]').forEach(el=>el.onclick=()=>transferModal(el.dataset.transfer));
  }
@@ -124,7 +146,7 @@ function transferModal(sid){
  const from=old?.from||t.members[0]?.id,to=old?.to||t.members.find(m=>m.id!==from)?.id||t.members[0]?.id;
  const body=`<div class="field"><label>보내는 사람</label><select id="transferFrom">${t.members.map(m=>`<option value="${m.id}" ${from===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>
  <div class="field"><label>받는 사람</label><select id="transferTo">${t.members.map(m=>`<option value="${m.id}" ${to===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>
- <div class="row"><div class="field"><label>실제 송금액 (${t.currency})</label><input id="transferAmount" type="number" min="0" step="any" inputmode="decimal" placeholder="예: 1000" value="${old?.amount??''}"></div><div class="field"><label>날짜</label><input id="transferDate" type="date" value="${old?.date||new Date().toISOString().slice(0,10)}"></div></div>
+ <div class="row"><div class="field"><label>실제 송금액 (${t.currency})</label><input id="transferAmount" type="number" min="0" step="any" inputmode="decimal" placeholder="예: 1000" value="${old?.amount??''}"></div><div class="field"><label>날짜</label><input id="transferDate" type="date" value="${old?.date||todayLocal()}"></div></div>
  <div class="field"><label>메모 (선택)</label><input id="transferNote" maxlength="80" placeholder="예: 중간 정산 추가 송금" value="${esc(old?.note||'')}"></div>
  <div class="hint">예: B가 A에게 500바트를 보내야 하지만 실제로 1,000바트를 보냈다면 1,000을 입력하세요. 초과 지급한 500바트는 B의 선지급 잔액으로 반영됩니다.</div>
  <button class="btn full" id="saveTransfer">${old?'송금 수정':'송금 기록'}</button>${old?'<button class="btn danger full" id="deleteTransfer" style="margin-top:8px">송금 기록 삭제</button>':''}`;
@@ -132,7 +154,7 @@ function transferModal(sid){
   const f=document.getElementById('transferFrom'),toSel=document.getElementById('transferTo');
   f.onchange=()=>{if(f.value===toSel.value){const other=t.members.find(m=>m.id!==f.value);if(other)toSel.value=other.id;}};
   toSel.onchange=()=>{if(f.value===toSel.value){const other=t.members.find(m=>m.id!==toSel.value);if(other)f.value=other.id;}};
-  document.getElementById('saveTransfer').onclick=()=>{const fromId=f.value,toId=toSel.value,amount=Number(document.getElementById('transferAmount').value);if(fromId===toId)return toast('보내는 사람과 받는 사람을 다르게 선택해 주세요');if(!(amount>0))return toast('송금액을 확인해 주세요');const item={id:old?.id||id(),from:fromId,to:toId,amount,date:document.getElementById('transferDate').value,note:document.getElementById('transferNote').value.trim()};if(old)Object.assign(old,item);else{t.settlements=t.settlements||[];t.settlements.push(item)}save();closeModal();render();toast('송금 내역을 저장했어요')};
+  document.getElementById('saveTransfer').onclick=()=>{const fromId=f.value,toId=toSel.value,amount=roundUnit(Number(document.getElementById('transferAmount').value),t.currency);if(fromId===toId)return toast('보내는 사람과 받는 사람을 다르게 선택해 주세요');if(!(amount>0))return toast('송금액을 확인해 주세요');const item={id:old?.id||id(),from:fromId,to:toId,amount,date:document.getElementById('transferDate').value,note:document.getElementById('transferNote').value.trim()};if(old)Object.assign(old,item);else{t.settlements=t.settlements||[];t.settlements.push(item)}save();closeModal();render();toast('송금 내역을 저장했어요')};
   const del=document.getElementById('deleteTransfer');if(del)del.onclick=()=>{if(confirm('이 송금 기록을 삭제할까요?')){t.settlements=t.settlements.filter(x=>x.id!==sid);save();closeModal();render();toast('송금 기록을 삭제했어요')}};
  });
 }
@@ -154,7 +176,7 @@ function expenseModal(eid){
  const shares=old?.shares||Object.fromEntries(t.members.map(m=>[m.id,0]));
  const checked=old?Object.keys(shares):t.members.map(m=>m.id);
  const body=`<div class="field"><label>사용처 / 내용</label><input id="expTitle" placeholder="예: 저녁 식사, 택시, 마사지" value="${esc(old?.title||'')}"></div>
- <div class="row"><div class="field"><label>금액 (${t.currency})</label><input id="expAmount" type="number" min="0" step="any" inputmode="decimal" placeholder="금액" value="${old?.amount??''}"></div><div class="field"><label>날짜</label><input id="expDate" type="date" value="${old?.date||new Date().toISOString().slice(0,10)}"></div></div>
+ <div class="row"><div class="field"><label>금액 (${t.currency})</label><input id="expAmount" type="number" min="0" step="any" inputmode="decimal" placeholder="금액" value="${old?.amount??''}"></div><div class="field"><label>날짜</label><input id="expDate" type="date" value="${old?.date||todayLocal()}"></div></div>
  <div class="field"><label>결제한 사람</label><select id="expPayer">${t.members.map(m=>`<option value="${m.id}" ${payer===m.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>
  <div class="field"><label>비용 부담 방식</label><select id="splitMode"><option value="equal">선택한 인원끼리 균등 분배</option><option value="custom">각자 부담 금액 직접 입력</option></select></div>
  <div class="field"><label>비용을 부담할 사람</label><div class="checklist">${t.members.map(m=>`<label class="check"><input type="checkbox" class="participant" value="${m.id}" ${checked.includes(m.id)?'checked':''}>${esc(m.name)}</label>`).join('')}</div></div>
@@ -166,11 +188,11 @@ function expenseModal(eid){
  function drawCustom(){const ids=[...document.querySelectorAll('.participant:checked')].map(x=>x.value);custom.innerHTML=mode.value==='custom'?ids.map(pid=>`<div class="field"><label>${esc(personName(t,pid))} 부담 금액</label><input class="customShare" data-pid="${pid}" type="number" min="0" step="any" inputmode="decimal" value="${old?.shares?.[pid]??''}" placeholder="금액"></div>`).join(''):''}
  mode.onchange=drawCustom;document.querySelectorAll('.participant').forEach(x=>x.onchange=drawCustom);drawCustom();
  document.getElementById('saveExpense').onclick=()=>{
-  const title=document.getElementById('expTitle').value.trim(),amount=Number(document.getElementById('expAmount').value),ids=[...document.querySelectorAll('.participant:checked')].map(x=>x.value);
+  const title=document.getElementById('expTitle').value.trim(),amount=roundUnit(Number(document.getElementById('expAmount').value),t.currency),ids=[...document.querySelectorAll('.participant:checked')].map(x=>x.value);
   if(!title)return toast('사용처를 입력해 주세요');if(!(amount>0))return toast('금액을 확인해 주세요');if(!ids.length)return toast('부담자를 한 명 이상 선택해 주세요');
   let sh={};
-  if(mode.value==='equal'){const each=amount/ids.length;ids.forEach((pid,i)=>sh[pid]=i===ids.length-1?amount-each*(ids.length-1):each)}
-  else{document.querySelectorAll('.customShare').forEach(x=>sh[x.dataset.pid]=Number(x.value)||0);const sum=Object.values(sh).reduce((a,b)=>a+b,0);if(Math.abs(sum-amount)>0.01)return toast('개별 부담 금액 합계가 전체 금액과 다릅니다')}
+  if(mode.value==='equal'){sh=splitEqual(amount,ids,t.currency)}
+  else{document.querySelectorAll('.customShare').forEach(x=>sh[x.dataset.pid]=roundUnit(Number(x.value)||0,t.currency));const sum=Object.values(sh).reduce((a,b)=>a+b,0);if(Math.abs(sum-amount)>unitOf(t.currency)/2)return toast('개별 부담 금액 합계가 전체 금액과 다릅니다')}
   const item={id:old?.id||id(),title,amount,payer:document.getElementById('expPayer').value,date:document.getElementById('expDate').value,shares:sh,custom:mode.value==='custom'};
   if(old)Object.assign(old,item);else t.expenses.push(item);
   save();closeModal();render();toast('지출을 저장했어요');
@@ -179,13 +201,13 @@ function expenseModal(eid){
  });
 }
 function newTripModal(){
- openModal('새 여행 만들기',`<div class="field"><label>여행 이름</label><input id="newName" placeholder="예: 방콕 여행"></div><div class="field"><label>기준 통화</label><select id="newCurrency">${Object.keys(currencyNames).map(c=>`<option value="${c}" ${c==='THB'?'selected':''}>${c} · ${currencyNames[c]}</option>`).join('')}</select></div><div class="field"><label>여행 시작일</label><input type="date" id="newDate" value="${new Date().toISOString().slice(0,10)}"></div><div class="field"><label>멤버 이름 (쉼표로 구분)</label><input id="newMembers" placeholder="예: 병철, 민수, 영수"></div><button class="btn full" id="createTrip">여행 만들기</button>`,()=>{
+ openModal('새 여행 만들기',`<div class="field"><label>여행 이름</label><input id="newName" placeholder="예: 방콕 여행"></div><div class="field"><label>기준 통화</label><select id="newCurrency">${Object.keys(currencyNames).map(c=>`<option value="${c}" ${c==='THB'?'selected':''}>${c} · ${currencyNames[c]}</option>`).join('')}</select></div><div class="field"><label>여행 시작일</label><input type="date" id="newDate" value="${todayLocal()}"></div><div class="field"><label>멤버 이름 (쉼표로 구분)</label><input id="newMembers" placeholder="예: 병철, 민수, 영수"></div><button class="btn full" id="createTrip">여행 만들기</button>`,()=>{
  document.getElementById('createTrip').onclick=()=>{const name=document.getElementById('newName').value.trim()||'새 여행',names=document.getElementById('newMembers').value.split(',').map(x=>x.trim()).filter(Boolean);if(!names.length)return toast('멤버 이름을 한 명 이상 입력해 주세요');const t={id:id(),name,currency:document.getElementById('newCurrency').value,startDate:document.getElementById('newDate').value,members:names.map(name=>({id:id(),name})),expenses:[],settlements:[]};db.trips.push(t);activeId=t.id;tab='expenses';save();closeModal();render();toast('새 여행을 만들었어요')};
  });
 }
 function backupModal(){
  openModal('데이터 백업 · 복원',`<div class="hint">여행 기록은 이 기기 안에만 저장됩니다. 휴대폰 변경이나 브라우저 초기화에 대비해 백업 파일을 보관해 주세요.</div><button class="btn full" id="exportData">백업 파일 저장 (.json)</button><div class="field" style="margin-top:18px"><label>백업 파일 불러오기</label><input type="file" id="importFile" accept=".json,application/json"></div><button class="btn secondary full" id="importData">백업 복원</button>`,()=>{
- document.getElementById('exportData').onclick=()=>{const blob=new Blob([JSON.stringify(db,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='trip-pay-backup-'+new Date().toISOString().slice(0,10)+'.json';a.click();URL.revokeObjectURL(a.href);toast('백업 파일을 저장했어요')};
+ document.getElementById('exportData').onclick=()=>{const blob=new Blob([JSON.stringify(db,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='trip-pay-backup-'+todayLocal()+'.json';a.click();URL.revokeObjectURL(a.href);toast('백업 파일을 저장했어요')};
  document.getElementById('importData').onclick=()=>{const f=document.getElementById('importFile').files[0];if(!f)return toast('백업 파일을 선택해 주세요');const r=new FileReader();r.onload=()=>{try{const data=JSON.parse(r.result);if(!Array.isArray(data.trips))throw Error();if(!confirm('현재 기록을 백업 파일 내용으로 교체할까요?'))return;db=data;activeId=db.activeId||null;save();closeModal();render();toast('백업을 복원했어요')}catch(e){toast('올바른 TRIP PAY 백업 파일이 아닙니다')}};r.readAsText(f)};
  });
 }
@@ -231,7 +253,12 @@ render();
 // PWA: 앱 파일을 최초 방문 시 캐시해 이후 오프라인에서도 실행합니다.
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(err => console.warn('SW 등록 실패', err));
+    const hadController=!!navigator.serviceWorker.controller;
+    let reloading=false;
+    navigator.serviceWorker.addEventListener('controllerchange',()=>{
+      if(!hadController||reloading)return;reloading=true;location.reload();
+    });
+    navigator.serviceWorker.register('./sw.js').then(reg=>reg.update()).catch(err => console.warn('SW 등록 실패', err));
   });
 }
 // A compact way to reach the shareable settlement from the settlement tab title.
